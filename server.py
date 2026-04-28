@@ -22,8 +22,8 @@ META_FILE = BASE_DIR / "documents.json"
 CHROMA_DIR = BASE_DIR / "chroma"
 
 SUPPORTED_EXT = {"docx", "xlsx", "pdf", "txt", "md", "csv", "json"}
-CHUNK_SIZE = 2000  # chars per chunk
-CHUNK_OVERLAP = 200
+CHUNK_SIZE = 800   # chars per chunk (GigaChat embedding has input token limit)
+CHUNK_OVERLAP = 100
 
 # ChromaDB client
 _chroma_client = None
@@ -122,6 +122,7 @@ def chunk_text(text, size=CHUNK_SIZE, overlap=CHUNK_OVERLAP):
 def index_document(doc_id, md_text):
     """Chunk text, get embeddings from GigaChat, store in ChromaDB."""
     from llm import embed
+    import time
 
     collection = get_chroma()
     chunks = chunk_text(md_text)
@@ -129,28 +130,36 @@ def index_document(doc_id, md_text):
     if not chunks:
         return 0
 
-    # Embed in batches of 10
-    all_embeddings = []
-    for i in range(0, len(chunks), 10):
-        batch = chunks[i:i + 10]
-        try:
-            batch_embeddings = embed(batch)
-            all_embeddings.extend(batch_embeddings)
-        except Exception as e:
-            print(f"[EMBED] Error on batch {i}: {e}")
-            return 0
-
-    # Store in ChromaDB
-    ids = [f"{doc_id}_{j}" for j in range(len(chunks))]
-    metadatas = [{"doc_id": doc_id, "chunk_index": j} for j in range(len(chunks))]
-
-    # Remove old chunks for this doc
+    # Remove old chunks for this doc first
     try:
         existing = collection.get(where={"doc_id": doc_id})
         if existing["ids"]:
             collection.delete(ids=existing["ids"])
     except Exception:
         pass
+
+    # Embed one by one with retry (GigaChat has strict rate limits)
+    all_embeddings = []
+    all_chunks = []
+    for i, chunk in enumerate(chunks):
+        for attempt in range(3):
+            try:
+                emb = embed([chunk])
+                all_embeddings.append(emb[0])
+                all_chunks.append(chunk)
+                break
+            except Exception as e:
+                print(f"[EMBED] Retry {attempt+1}/3 for chunk {i}: {e}")
+                time.sleep(2 * (attempt + 1))
+        else:
+            print(f"[EMBED] Skipping chunk {i} after 3 failures")
+
+    if not all_chunks:
+        return 0
+
+    # Store in ChromaDB
+    ids = [f"{doc_id}_{j}" for j in range(len(all_chunks))]
+    metadatas = [{"doc_id": doc_id, "chunk_index": j} for j in range(len(all_chunks))]
 
     collection.add(
         ids=ids,
@@ -173,29 +182,59 @@ def delete_from_index(doc_id):
         pass
 
 
-def search_index(query, n_results=10):
-    """Search ChromaDB for relevant chunks."""
+def search_index(query, n_per_doc=5, n_top=5):
+    """Search ChromaDB: get top chunks per document + globally."""
     from llm import embed
 
     collection = get_chroma()
+    meta = load_meta()
     query_embedding = embed([query])[0]
 
-    results = collection.query(
-        query_embeddings=[query_embedding],
-        n_results=n_results,
-        include=["documents", "metadatas", "distances"],
-    )
+    all_chunks = []
 
-    chunks = []
-    if results and results["documents"]:
-        for doc, meta, dist in zip(results["documents"][0], results["metadatas"][0], results["distances"][0]):
-            chunks.append({
-                "text": doc,
-                "doc_id": meta["doc_id"],
-                "distance": dist,
-            })
+    # 1) Get top chunks from EACH document separately
+    for doc_id in meta:
+        try:
+            results = collection.query(
+                query_embeddings=[query_embedding],
+                n_results=n_per_doc,
+                where={"doc_id": doc_id},
+                include=["documents", "metadatas", "distances"],
+            )
+            if results and results["documents"]:
+                for doc, m, dist in zip(results["documents"][0], results["metadatas"][0], results["distances"][0]):
+                    all_chunks.append({"text": doc, "doc_id": doc_id, "distance": dist})
+        except Exception:
+            pass
 
-    return chunks
+    # 2) Also get global top results (may overlap, that's fine)
+    try:
+        total_chunks = collection.count()
+        n_global = min(n_top, total_chunks)
+        if n_global > 0:
+            results = collection.query(
+                query_embeddings=[query_embedding],
+                n_results=n_global,
+                include=["documents", "metadatas", "distances"],
+            )
+            if results and results["documents"]:
+                for doc, m, dist in zip(results["documents"][0], results["metadatas"][0], results["distances"][0]):
+                    all_chunks.append({"text": doc, "doc_id": m["doc_id"], "distance": dist})
+    except Exception:
+        pass
+
+    # Deduplicate by text content
+    seen = set()
+    unique = []
+    for c in all_chunks:
+        key = c["text"][:200]
+        if key not in seen:
+            seen.add(key)
+            unique.append(c)
+
+    # Sort by relevance
+    unique.sort(key=lambda x: x["distance"])
+    return unique
 
 
 # ── Routes ──
@@ -301,8 +340,8 @@ def search():
     if not query:
         return jsonify({"error": "Пустой запрос"}), 400
 
-    # Search ChromaDB
-    chunks = search_index(query, n_results=10)
+    # Search ChromaDB — top chunks from every document
+    chunks = search_index(query, n_per_doc=5, n_top=5)
 
     meta = load_meta()
 
@@ -327,7 +366,8 @@ def search():
         f"Документы в базе знаний:\n{doc_list}\n\n"
         f"Найденные фрагменты:\n{context}\n\n"
         f"Ответь на вопрос четко, информативно, без общих фраз, без повторов. "
-        f"Основывайся ТОЛЬКО на этих фрагментах. Приводи конкретные факты и примеры из документов.\n"
+        f"Основывайся ТОЛЬКО на этих фрагментах. Приводи конкретные факты и примеры из документов. "
+        f"Если в списке документов есть документы, фрагменты которых не попали в результаты — всё равно упомяни их наличие.\n"
         f"Не упоминай оценки релевантности или номера фрагментов.\n"
         f"Если фрагменты не содержат ответа — напиши: в базе знаний нет релевантной информации по этому вопросу.\n\n"
         f"Формат: markdown — **жирный** для ключевых понятий, "
@@ -351,5 +391,5 @@ if __name__ == "__main__":
     # Init ChromaDB
     get_chroma()
 
-    print("🧠 RAG Knowledge Base (GigaChat + ChromaDB): http://localhost:8788")
+    print("🧠 RAG Knowledge Base (GigaChat + ChromaDB): http://0.0.0.0:8788")
     app.run(host="0.0.0.0", port=8788, debug=False)
