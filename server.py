@@ -244,6 +244,11 @@ def index():
     return send_file(Path(__file__).parent / "static" / "index.html")
 
 
+@app.route("/static/<path:filename>")
+def static_files(filename):
+    return send_file(Path(__file__).parent / "static" / filename)
+
+
 @app.route("/api/documents", methods=["GET"])
 def list_documents():
     meta = load_meta()
